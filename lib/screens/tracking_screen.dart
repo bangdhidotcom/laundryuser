@@ -1,321 +1,227 @@
+// ignore_for_file: avoid_print
+
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
-import 'package:lucide_icons/lucide_icons.dart';
-import 'package:intl/intl.dart';
-import '../models/order_model.dart';
-import '../services/user_service.dart';
-import '../services/weather_service.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
 
 class TrackingScreen extends StatefulWidget {
-  final Order order;
-  const TrackingScreen({super.key, required this.order});
+  final String orderId;
+
+  const TrackingScreen({super.key, required this.orderId});
 
   @override
   State<TrackingScreen> createState() => _TrackingScreenState();
 }
 
 class _TrackingScreenState extends State<TrackingScreen> {
-  final UserService _userService = UserService();
-  final WeatherService _weatherService = WeatherService();
+  final _supabase = Supabase.instance.client;
+  
+  // Koordinat Default (Malang - UMM) - Ubah sesuai lokasi default outletmu
+  LatLng _courierLocation = const LatLng(-7.921345, 112.599231);
+  LatLng? _userLocation; // Nanti diambil dari data order (alamat user)
+  
+  bool _isLoading = true;
+  String? _courierName;
+  String? _courierPhone;
+  String _status = 'Menunggu...';
+  
   final MapController _mapController = MapController();
-
-  Map<String, dynamic>? _weatherData;
-  bool _isBadWeather = false;
+  StreamSubscription? _courierSubscription;
 
   @override
   void initState() {
     super.initState();
-    _checkWeather();
+    _fetchOrderAndCourier();
   }
 
-  Future<void> _checkWeather() async {
-    final data = await _weatherService.getCurrentWeather();
-    if (mounted && data.isNotEmpty) {
-      setState(() {
-        _weatherData = data;
-        if (data['weather'] != null && data['weather'].isNotEmpty) {
-          final id = data['weather'][0]['id'] as int;
-          _isBadWeather = (id >= 200 && id <= 531);
-        }
-      });
+  @override
+  void dispose() {
+    _courierSubscription?.cancel();
+    super.dispose();
+  }
+
+  // 1. Ambil Data Order & Siapa Kurirnya
+  Future<void> _fetchOrderAndCourier() async {
+    try {
+      // Ambil data order untuk tahu lokasi user & ID kurir
+      final orderData = await _supabase
+          .from('orders')
+          .select('latitude, longitude, courier_id, status, couriers(name, phone, current_lat, current_lng)')
+          .eq('id', widget.orderId)
+          .single();
+
+      if (orderData['latitude'] != null && orderData['longitude'] != null) {
+        _userLocation = LatLng(orderData['latitude'], orderData['longitude']);
+      }
+
+      final courierData = orderData['couriers']; // Data kurir dari relasi (join)
+      final courierId = orderData['courier_id'];
+
+      if (courierId != null && courierData != null) {
+        setState(() {
+          _courierName = courierData['name'];
+          _courierPhone = courierData['phone'];
+          _status = orderData['status'] == 'delivery' ? 'Sedang Mengantar' : 'Menjemput';
+          
+          // Set posisi awal kurir
+          if (courierData['current_lat'] != null) {
+            _courierLocation = LatLng(courierData['current_lat'], courierData['current_lng']);
+          }
+          _isLoading = false;
+        });
+
+        // 2. Mulai Live Tracking (Subscribe ke tabel couriers)
+        _subscribeToCourierLocation(courierId);
+        
+      } else {
+        setState(() {
+          _status = "Belum ada kurir";
+          _isLoading = false;
+        });
+      }
+    } catch (e) {
+      print("Error fetch tracking: $e");
+      setState(() => _isLoading = false);
     }
   }
 
-  int _getCurrentStep(String status) {
-    if (status == 'pending') return 0;
-    if (status == 'pickup') return 1;
-    if (status == 'process' || status == 'washing' || status == 'ironing')
-      return 2;
-    if (status == 'delivery') return 3;
-    if (status == 'completed') return 4;
-    return 0;
+  // 3. Fungsi Ajaib: Mendengarkan Pergerakan Kurir Realtime
+  void _subscribeToCourierLocation(int courierId) {
+    print("📡 Mulai memantau kurir ID: $courierId");
+    
+    _courierSubscription = _supabase
+        .from('couriers')
+        .stream(primaryKey: ['id'])
+        .eq('id', courierId)
+        .listen((List<Map<String, dynamic>> data) {
+          if (data.isNotEmpty) {
+            final courier = data.first;
+            if (courier['current_lat'] != null && courier['current_lng'] != null) {
+              final newLocation = LatLng(courier['current_lat'], courier['current_lng']);
+              
+              print("📍 Kurir bergerak ke: $newLocation");
+              
+              setState(() {
+                _courierLocation = newLocation;
+              });
+
+              // Opsional: Gerakkan kamera peta agar mengikuti kurir
+              _mapController.move(newLocation, 15.0);
+            }
+          }
+        });
   }
 
   @override
   Widget build(BuildContext context) {
-    final userLat = widget.order.latitude ?? -7.9666;
-    final userLng = widget.order.longitude ?? 112.6326;
-    final userPos = LatLng(userLat, userLng);
-
-    final bool hasCourier = widget.order.courierId != null;
-
-    final bool isTrackingActive = (widget.order.status == 'pickup' ||
-            widget.order.status == 'delivery') &&
-        hasCourier;
-
     return Scaffold(
       appBar: AppBar(
-        title: Text("Lacak Order #${widget.order.id ?? '-'}"),
+        title: const Text('Lacak Pesanan'),
         backgroundColor: Colors.white,
-        foregroundColor: Colors.black,
         elevation: 0,
       ),
-      body: Column(
-        children: [
-          Expanded(
-            flex: 2,
-            child: Stack(
+      body: _isLoading
+          ? const Center(child: CircularProgressIndicator())
+          : Stack(
               children: [
-                StreamBuilder<Map<String, dynamic>?>(
-                  stream: isTrackingActive
-                      ? _userService
-                          .streamCourierLocation(widget.order.courierId!)
-                      : Stream.value(null),
-                  builder: (context, snapshot) {
-                    LatLng? courierPos;
-                    if (snapshot.hasData && snapshot.data != null) {
-                      final lat = snapshot.data!['current_lat'];
-                      final lng = snapshot.data!['current_lng'];
-                      if (lat != null && lng != null) {
-                        courierPos = LatLng(lat, lng);
-                      }
-                    }
-
-                    return FlutterMap(
-                      mapController: _mapController,
-                      options: MapOptions(
-                        initialCenter: userPos,
-                        initialZoom: 14,
-                      ),
-                      children: [
-                        TileLayer(
-                          urlTemplate:
-                              'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
-                          userAgentPackageName: 'com.laundry3b.user',
-                        ),
-                        MarkerLayer(
-                          markers: [
-                            Marker(
-                              point: userPos,
-                              width: 50,
-                              height: 50,
-                              child: const Icon(LucideIcons.home,
-                                  color: Colors.blue, size: 40),
+                // --- PETA ---
+                FlutterMap(
+                  mapController: _mapController,
+                  options: MapOptions(
+                    initialCenter: _courierLocation, // Fokus awal ke kurir
+                    initialZoom: 14.5,
+                  ),
+                  children: [
+                    TileLayer(
+                      urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+                      userAgentPackageName: 'com.laundry3b.user',
+                    ),
+                    MarkerLayer(
+                      markers: [
+                        // Marker User (Rumah)
+                        if (_userLocation != null)
+                          Marker(
+                            point: _userLocation!,
+                            width: 80,
+                            height: 80,
+                            child: const Column(
+                              children: [
+                                Icon(Icons.home, color: Colors.blue, size: 40),
+                                Text("Saya", style: TextStyle(fontWeight: FontWeight.bold)),
+                              ],
                             ),
-                            if (courierPos != null)
-                              Marker(
-                                point: courierPos,
-                                width: 50,
-                                height: 50,
-                                child: const Icon(LucideIcons.bike,
-                                    color: Colors.orange, size: 40),
-                              ),
-                          ],
-                        ),
-                        if (courierPos != null)
-                          PolylineLayer(
-                            polylines: [
-                              Polyline(
-                                points: [userPos, courierPos],
-                                strokeWidth: 3,
-                                color: Colors.blueAccent,
-                                isDotted: true,
-                              ),
+                          ),
+
+                        // Marker Kurir (Motor)
+                        Marker(
+                          point: _courierLocation,
+                          width: 80,
+                          height: 80,
+                          child: const Column(
+                            children: [
+                              Icon(Icons.delivery_dining, color: Colors.red, size: 40), // Ikon Motor/Kurir
+                              // Text("Kurir", style: TextStyle(fontWeight: FontWeight.bold, color: Colors.red)),
                             ],
                           ),
+                        ),
                       ],
-                    );
-                  },
+                    ),
+                  ],
                 ),
-                if (_isBadWeather)
-                  Positioned(
-                    top: 10,
-                    left: 10,
-                    right: 10,
-                    child: Container(
-                      padding: const EdgeInsets.all(12),
-                      decoration: BoxDecoration(
-                        color: Colors.redAccent.withOpacity(0.9),
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      child: const Row(
+
+                // --- INFO KURIR (DI BAWAH) ---
+                Positioned(
+                  bottom: 20,
+                  left: 20,
+                  right: 20,
+                  child: Card(
+                    elevation: 5,
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(15)),
+                    child: Padding(
+                      padding: const EdgeInsets.all(16),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
                         children: [
-                          Icon(LucideIcons.cloudRain, color: Colors.white),
-                          SizedBox(width: 10),
-                          Expanded(
-                              child: Text(
-                                  "Cuaca buruk terdeteksi. Pengantaran mungkin terlambat.",
-                                  style: TextStyle(
-                                      color: Colors.white, fontSize: 12))),
+                          Row(
+                            children: [
+                              const CircleAvatar(
+                                radius: 25,
+                                backgroundColor: Colors.blue,
+                                child: Icon(Icons.person, color: Colors.white),
+                              ),
+                              const SizedBox(width: 15),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      _courierName ?? "Mencari Driver...",
+                                      style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+                                    ),
+                                    Text(
+                                      _status,
+                                      style: TextStyle(color: Colors.grey[600]),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              if (_courierPhone != null)
+                                IconButton(
+                                  icon: const Icon(Icons.phone, color: Colors.green),
+                                  onPressed: () {
+                                  },
+                                ),
+                            ],
+                          ),
                         ],
                       ),
                     ),
                   ),
-                if (!hasCourier &&
-                    (widget.order.status == 'pickup' ||
-                        widget.order.status == 'delivery'))
-                  Positioned(
-                    bottom: 10,
-                    left: 20,
-                    right: 20,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                          vertical: 8, horizontal: 16),
-                      decoration: BoxDecoration(
-                          color: Colors.orange,
-                          borderRadius: BorderRadius.circular(20)),
-                      child: const Text("Menunggu Admin menugaskan kurir...",
-                          textAlign: TextAlign.center,
-                          style: TextStyle(
-                              color: Colors.white,
-                              fontWeight: FontWeight.bold)),
-                    ),
-                  ),
+                ),
               ],
             ),
-          ),
-          Expanded(
-            flex: 3,
-            child: Container(
-              padding: const EdgeInsets.all(20),
-              decoration: const BoxDecoration(
-                color: Colors.white,
-                borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
-                boxShadow: [
-                  BoxShadow(
-                      color: Colors.black12,
-                      blurRadius: 10,
-                      offset: Offset(0, -5))
-                ],
-              ),
-              child: SingleChildScrollView(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(_getStatusTitle(widget.order.status),
-                        style: const TextStyle(
-                            fontSize: 20, fontWeight: FontWeight.bold)),
-                    const SizedBox(height: 8),
-                    Text(_getStatusDesc(widget.order.status),
-                        style: TextStyle(color: Colors.grey[600])),
-                    const SizedBox(height: 24),
-                    _buildTimeline(_getCurrentStep(widget.order.status)),
-                    const SizedBox(height: 24),
-                    const Divider(),
-                    _buildInfoRow(
-                        "Total Biaya",
-                        NumberFormat.currency(
-                                locale: 'id_ID',
-                                symbol: 'Rp ',
-                                decimalDigits: 0)
-                            .format(widget.order.totalPrice)),
-                    const SizedBox(height: 8),
-                    _buildInfoRow(
-                        "Metode",
-                        widget.order.deliveryMethod == 'pickup'
-                            ? "Jemput & Antar"
-                            : "Antar Sendiri"),
-                    if (widget.order.pickupSchedule != null) ...[
-                      const SizedBox(height: 8),
-                      _buildInfoRow(
-                          "Jadwal",
-                          DateFormat('dd MMM, HH:mm')
-                              .format(widget.order.pickupSchedule!)),
-                    ]
-                  ],
-                ),
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  String _getStatusTitle(String status) {
-    switch (status) {
-      case 'pending':
-        return "Menunggu Konfirmasi";
-      case 'pickup':
-        return "Proses Penjemputan";
-      case 'process':
-        return "Sedang Dicuci";
-      case 'delivery':
-        return "Proses Pengantaran";
-      case 'completed':
-        return "Selesai";
-      default:
-        return "Dalam Proses";
-    }
-  }
-
-  String _getStatusDesc(String status) {
-    switch (status) {
-      case 'pending':
-        return "Pesananmu sedang dicek admin.";
-      case 'pickup':
-        return "Kurir akan segera menuju lokasimu.";
-      case 'process':
-        return "Pakaianmu sedang dibuat bersih & wangi.";
-      case 'delivery':
-        return "Pakaian bersih sedang OTW ke rumahmu.";
-      case 'completed':
-        return "Terima kasih sudah laundry di sini!";
-      default:
-        return "Mohon tunggu update selanjutnya.";
-    }
-  }
-
-  Widget _buildTimeline(int step) {
-    final icons = [
-      LucideIcons.clock,
-      LucideIcons.bike,
-      LucideIcons.shirt,
-      LucideIcons.package,
-      LucideIcons.checkCircle
-    ];
-    final labels = ['Pending', 'Jemput', 'Cuci', 'Antar', 'Selesai'];
-
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-      children: List.generate(icons.length, (i) {
-        final active = i <= step;
-        return Expanded(
-          child: Column(
-            children: [
-              Icon(icons[i], color: active ? Colors.blue : Colors.grey[300]),
-              const SizedBox(height: 4),
-              Text(labels[i],
-                  style: TextStyle(
-                      fontSize: 10,
-                      color: active ? Colors.blue : Colors.grey,
-                      fontWeight:
-                          active ? FontWeight.bold : FontWeight.normal)),
-            ],
-          ),
-        );
-      }),
-    );
-  }
-
-  Widget _buildInfoRow(String label, String value) {
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-      children: [
-        Text(label, style: TextStyle(color: Colors.grey[600])),
-        Text(value, style: const TextStyle(fontWeight: FontWeight.bold)),
-      ],
     );
   }
 }

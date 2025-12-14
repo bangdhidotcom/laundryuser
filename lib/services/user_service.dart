@@ -1,5 +1,8 @@
+// ignore_for_file: avoid_print
+
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../models/order_model.dart';
+import 'package:firebase_messaging/firebase_messaging.dart';
 
 class UserService {
   final _supabase = Supabase.instance.client;
@@ -92,5 +95,28 @@ class UserService {
         .stream(primaryKey: ['id'])
         .eq('id', courierId)
         .map((event) => event.isNotEmpty ? event.first : null);
+  }
+
+  Future<void> syncFcmToken() async {
+    try {
+      final user = Supabase.instance.client.auth.currentUser;
+      if (user == null) return;
+
+      // Ambil token dari Firebase
+      String? token = await FirebaseMessaging.instance.getToken();
+      
+      if (token != null) {
+        // Update tabel customers
+        // Kita cari customer berdasarkan auth_id
+        await Supabase.instance.client
+            .from('customers')
+            .update({'fcm_token': token})
+            .eq('auth_id', user.id);
+            
+        print("✅ FCM Token User berhasil disinkronkan: $token");
+      }
+    } catch (e) {
+      print("⚠️ Gagal sync token: $e");
+    }
   }
 }

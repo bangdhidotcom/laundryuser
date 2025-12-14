@@ -59,7 +59,10 @@ class OrdersScreen extends StatelessWidget {
                     Navigator.push(
                       context,
                       MaterialPageRoute(
-                          builder: (_) => TrackingScreen(order: order)),
+                          builder: (_) => TrackingScreen(
+                            orderId: order.id.toString(), // Kirim ID saja
+                          ),
+                      ),
                     );
                   },
                   borderRadius: BorderRadius.circular(12),

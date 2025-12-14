@@ -1,12 +1,19 @@
-// ignore_for_file: avoid_print
+// lib/services/notification_service.dart
+
+// ignore_for_file: avoid_print, unused_import, prefer_const_constructors
 
 import 'dart:convert';
+import 'dart:io';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
-import 'package:supabase_flutter/supabase_flutter.dart';
+import 'package:flutter/material.dart';
+import 'package:get/get.dart';
+import '../screens/orders_screen.dart'; 
+import '../screens/tracking_screen.dart'; 
 
+@pragma('vm:entry-point')
 Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
-  print("Notifikasi Background: ${message.messageId}");
+  print("Handling a background message: ${message.messageId}");
 }
 
 class NotificationService {
@@ -15,48 +22,92 @@ class NotificationService {
   NotificationService._internal();
 
   final FirebaseMessaging _firebaseMessaging = FirebaseMessaging.instance;
-  final FlutterLocalNotificationsPlugin _localNotifications = FlutterLocalNotificationsPlugin();
+  final FlutterLocalNotificationsPlugin _localNotifications =
+      FlutterLocalNotificationsPlugin();
+
+  // ID Channel harus beda dari sebelumnya jika ganti suara
+  static const String channelId = 'user_laundry_updates_v3'; 
+  static const String channelName = 'Update Status Laundry';
 
   Future<void> init() async {
-    await _firebaseMessaging.requestPermission(
+    // 1. Request Permission (Wajib untuk Android 13+)
+    NotificationSettings settings = await _firebaseMessaging.requestPermission(
       alert: true,
       badge: true,
       sound: true,
     );
 
-    // GANTI ICON DISINI: gunakan 'logo_notif'
-    const AndroidInitializationSettings androidSettings =
-        AndroidInitializationSettings('logo_notif');
-    
-    const DarwinInitializationSettings iosSettings = DarwinInitializationSettings();
+    if (settings.authorizationStatus != AuthorizationStatus.authorized) {
+      print('User declined or has not accepted permission');
+      return;
+    }
 
-    const InitializationSettings initSettings =
-        InitializationSettings(android: androidSettings, iOS: iosSettings);
+    // 2. Setup Local Notification (Android)
+    // Pastikan icon 'logo_notif' ada di folder drawable, kalau tidak pakai 'mipmap/ic_launcher'
+    const AndroidInitializationSettings androidSettings =
+        AndroidInitializationSettings('@drawable/logo_notif'); 
+
+    // Setup iOS (Standar)
+    const DarwinInitializationSettings iosSettings =
+        DarwinInitializationSettings(
+      requestSoundPermission: true,
+      requestBadgePermission: true,
+      requestAlertPermission: true,
+    );
+
+    const InitializationSettings initSettings = InitializationSettings(
+      android: androidSettings,
+      iOS: iosSettings,
+    );
 
     await _localNotifications.initialize(
       initSettings,
-      onDidReceiveNotificationResponse: (details) {
-        print("Notifikasi Lokal diklik: ${details.payload}");
-      },
+      onDidReceiveNotificationResponse: _onNotificationTap,
     );
 
+    // 3. Setup Channel Android dengan Suara Custom
+    // Pastikan file 'notifikasi.mp3' ada di android/app/src/main/res/raw/
+    const AndroidNotificationChannel channel = AndroidNotificationChannel(
+      channelId,
+      channelName,
+      description: 'Notifikasi update status cucian dan kurir',
+      importance: Importance.max,
+      playSound: true,
+      sound: RawResourceAndroidNotificationSound('notifikasi'), // Nama file tanpa .mp3
+    );
+
+    await _localNotifications
+        .resolvePlatformSpecificImplementation<
+            AndroidFlutterLocalNotificationsPlugin>()
+        ?.createNotificationChannel(channel);
+
+    // 4. Listeners (Mendengarkan Pesan)
     FirebaseMessaging.onBackgroundMessage(_firebaseMessagingBackgroundHandler);
 
+    // Saat aplikasi dibuka (Foreground)
     FirebaseMessaging.onMessage.listen((RemoteMessage message) {
-      print("Pesan diterima saat Foreground: ${message.notification?.title}");
+      print("Pesan masuk (Foreground): ${message.notification?.title}");
       _showLocalNotification(message);
     });
 
-    String? token = await _firebaseMessaging.getToken();
-    print("FCM TOKEN SAYA: $token");
-    
-    if (token != null) {
-      await _saveTokenToDatabase(token);
-    }
+    // Saat notifikasi diklik dari background
+    FirebaseMessaging.onMessageOpenedApp.listen((RemoteMessage message) {
+      print("Notifikasi diklik (Background)!");
+      _handleNavigation(message.data);
+    });
 
-    _firebaseMessaging.onTokenRefresh.listen(_saveTokenToDatabase);
+    // Saat aplikasi dibuka dari keadaan mati (Terminated)
+    final initialMessage = await _firebaseMessaging.getInitialMessage();
+    if (initialMessage != null) {
+      print("Aplikasi dibuka dari Notifikasi (Terminated)");
+      // Delay sedikit agar GetX siap
+      Future.delayed(const Duration(seconds: 2), () {
+        _handleNavigation(initialMessage.data);
+      });
+    }
   }
 
+  // --- TAMPILKAN NOTIFIKASI DI LAYAR ---
   Future<void> _showLocalNotification(RemoteMessage message) async {
     RemoteNotification? notification = message.notification;
     AndroidNotification? android = message.notification?.android;
@@ -66,15 +117,20 @@ class NotificationService {
         notification.hashCode,
         notification.title,
         notification.body,
-        const NotificationDetails(
+        NotificationDetails(
           android: AndroidNotificationDetails(
-            'high_importance_channel',
-            'Penting',
-            channelDescription: 'Notifikasi penting status laundry',
+            channelId,
+            channelName,
+            icon: '@drawable/logo_notif', // Sesuaikan icon
             importance: Importance.max,
             priority: Priority.high,
-            // GANTI ICON DISINI JUGA
-            icon: 'logo_notif',
+            playSound: true,
+            // PENTING: Suara Custom
+            sound: const RawResourceAndroidNotificationSound('notifikasi'),
+            color: const Color(0xFF00A8E8), // Warna branding biru
+          ),
+          iOS: const DarwinNotificationDetails(
+            presentSound: true,
           ),
         ),
         payload: json.encode(message.data),
@@ -82,19 +138,41 @@ class NotificationService {
     }
   }
 
-  Future<void> _saveTokenToDatabase(String token) async {
-    final userId = Supabase.instance.client.auth.currentUser?.id;
-    if (userId == null) return;
-
-    try {
-      await Supabase.instance.client
-          .from('customers')
-          .update({'fcm_token': token})
-          .eq('auth_id', userId);
-          
-      print("Token FCM berhasil disimpan ke Database!");
-    } catch (e) {
-      print("Gagal simpan token: $e");
+  // --- HANDLE KLIK NOTIFIKASI ---
+  static void _onNotificationTap(NotificationResponse details) {
+    if (details.payload != null) {
+      try {
+        final data = json.decode(details.payload!);
+        _instance._handleNavigation(data);
+      } catch (e) {
+        print("Error parsing payload: $e");
+      }
     }
+  }
+
+  // --- LOGIKA NAVIGASI PINTAR ---
+  void _handleNavigation(Map<String, dynamic> data) {
+    print("Navigasi dengan data: $data");
+    
+    String? orderId = data['order_id'];
+    String? status = data['status'];
+
+    if (orderId != null) {
+      if (status == 'delivery' || status == 'pickup') {
+        print("🛵 Mengarahkan ke Peta Tracking untuk Order $orderId");
+        
+        // PENTING: Arahkan ke TrackingScreen yang baru kita buat
+        Get.to(() => TrackingScreen(orderId: orderId)); 
+        
+      } else {
+        // Status lain (cuci/selesai) ke Detail atau List
+        Get.to(() => const OrdersScreen());
+      }
+    }
+  }
+
+  // --- HELPER: AMBIL TOKEN ---
+  Future<String?> getFcmToken() async {
+    return await _firebaseMessaging.getToken();
   }
 }
