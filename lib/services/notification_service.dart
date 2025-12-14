@@ -1,6 +1,6 @@
 // lib/services/notification_service.dart
 
-// ignore_for_file: avoid_print, unused_import, prefer_const_constructors
+// ignore_for_file: avoid_print, unused_import, prefer_const_constructors, unnecessary_brace_in_string_interps
 
 import 'dart:convert';
 import 'dart:io';
@@ -100,7 +100,9 @@ class NotificationService {
     final initialMessage = await _firebaseMessaging.getInitialMessage();
     if (initialMessage != null) {
       print("Aplikasi dibuka dari Notifikasi (Terminated)");
-      // Delay sedikit agar GetX siap
+
+      _logExperimentData(initialMessage, "TERMINATED");
+
       Future.delayed(const Duration(seconds: 2), () {
         _handleNavigation(initialMessage.data);
       });
@@ -109,6 +111,9 @@ class NotificationService {
 
   // --- TAMPILKAN NOTIFIKASI DI LAYAR ---
   Future<void> _showLocalNotification(RemoteMessage message) async {
+
+    _logExperimentData(message, "FOREGROUND");
+
     RemoteNotification? notification = message.notification;
     AndroidNotification? android = message.notification?.android;
 
@@ -136,6 +141,31 @@ class NotificationService {
         payload: json.encode(message.data),
       );
     }
+  }
+
+  void _logExperimentData(RemoteMessage message, String appState) {
+    final now = DateTime.now();
+    final sentTime = message.sentTime;
+
+    print("\n========= 🧪 DATA EKSPERIMEN ($appState) =========");
+    print("⏰ Waktu Kirim (Server FCM) : $sentTime");
+    print("⏰ Waktu Terima (HP User)   : $now");
+
+    if (sentTime != null) {
+      final difference = now.difference(sentTime).inMilliseconds;
+      print("⚡ SELISIH WAKTU (LATENSI)  : ${difference} ms ($difference milidetik)");
+      
+      if (difference < 1000) {
+        print("✅ Analisis: Sangat Cepat (Realtime)");
+      } else if (difference < 5000) {
+        print("⚠️ Analisis: Normal (Ada sedikit delay jaringan)");
+      } else {
+        print("❌ Analisis: Lambat (Mungkin efek Doze Mode/Hemat Baterai)");
+      }
+    } else {
+      print("⚠️ Tidak ada data waktu kirim dari server.");
+    }
+    print("==================================================\n");
   }
 
   // --- HANDLE KLIK NOTIFIKASI ---
